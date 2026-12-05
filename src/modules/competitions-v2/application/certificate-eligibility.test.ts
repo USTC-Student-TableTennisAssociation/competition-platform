@@ -553,6 +553,95 @@ test("an inactive opponent's voided pair is no obligation, including retained co
   assert.equal(result.state, "ELIGIBLE", JSON.stringify(result));
 });
 
+test("a group-only fixture can have an earlier reversed result and a new confirmed result", () => {
+  const a = entry("entry-a", ["user-a"], "single");
+  const b = entry("entry-b", ["user-b"], "single");
+  const c = entry("entry-c", ["user-c"], "single");
+  const d = entry("entry-d", ["user-d"], "single");
+  const original = fixture(a, b, [1, 2]);
+  const rejected = revision(original.id, a, b, { status: "REJECTED" });
+  const voided = revision(original.id, a, b, {
+    number: 2,
+    status: "VOIDED",
+    settlement: "REVERSED",
+  });
+  const recorded = revision(original.id, b, a, { number: 3 });
+  const otherGroup = fixture(c, d, [1, 2], { groupPosition: 2 });
+  const state = snapshot("single", "group_only", [[a, b], [c, d]], [
+    { ...original, resultRevisions: [rejected, voided, recorded] },
+    otherGroup,
+  ]);
+
+  const recordedEligibility = evaluateV2CertificateEligibility(state, "user-a");
+  assert.equal(recordedEligibility.state, "ELIGIBLE");
+  assert.deepEqual(recordedEligibility.qualifyingRevisionIds, [recorded.id]);
+  assert.equal(evaluateV2CertificateEligibility(state, "user-c").state, "ELIGIBLE");
+
+  const superseded = revision(original.id, b, a, { number: 3, status: "SUPERSEDED" });
+  const corrected = revision(original.id, b, a, {
+    number: 4,
+    supersedesRevisionId: recorded.id,
+  });
+  const afterCorrection = {
+    ...state,
+    fixtures: [
+      { ...original, resultRevisions: [rejected, voided, superseded, corrected] },
+      otherGroup,
+    ],
+  };
+  const correctedEligibility = evaluateV2CertificateEligibility(afterCorrection, "user-a");
+  assert.equal(correctedEligibility.state, "ELIGIBLE");
+  assert.deepEqual(correctedEligibility.qualifyingRevisionIds, [corrected.id]);
+
+  const afterSecondVoid = {
+    ...state,
+    fixtures: [
+      {
+        ...original,
+        status: "VOIDED" as const,
+        resultRevisions: [rejected, voided, superseded, revision(original.id, b, a, {
+          number: 4,
+          status: "VOIDED",
+          supersedesRevisionId: recorded.id,
+          settlement: "REVERSED",
+        })],
+      },
+      otherGroup,
+    ],
+  };
+  const voidedEligibility = evaluateV2CertificateEligibility(afterSecondVoid, "user-a");
+  assert.equal(voidedEligibility.state, "INELIGIBLE");
+  assert.equal(voidedEligibility.code, "NO_CONFIRMED_FIXTURE");
+  assert.equal(evaluateV2CertificateEligibility(afterSecondVoid, "user-c").state, "ELIGIBLE");
+});
+
+test("a detached effective result must be a fully reversed played result before the new root", () => {
+  const a = entry("entry-a", ["user-a"], "single");
+  const b = entry("entry-b", ["user-b"], "single");
+  const base = fixture(a, b, [1, 2]);
+  const voided = revision(base.id, a, b, { status: "VOIDED", settlement: "REVERSED" });
+  const recorded = revision(base.id, b, a, { number: 2 });
+  const invalidHistories = [
+    [{ ...voided, settlementEvents: voided.settlementEvents.slice(0, 1) }, recorded],
+    [{ ...voided, resolvedAt: new Date(NOW.getTime() + 1) }, recorded],
+    [revision(base.id, a, b, { status: "VOIDED", resolutionKind: "FORFEIT" }), recorded],
+    [revision(base.id, b, a), revision(base.id, a, b, {
+      number: 2, status: "VOIDED", settlement: "REVERSED",
+    })],
+  ];
+  for (const revisions of invalidHistories) {
+    const state = snapshot("single", "group_only", [[a, b]], [
+      { ...base, resultRevisions: revisions },
+    ]);
+    assert.equal(evaluateV2CertificateEligibility(state, "user-a").state, "INTEGRITY_ERROR");
+  }
+
+  const knockoutFormat = snapshot("single", "group_then_knockout", [[a, b]], [
+    { ...base, resultRevisions: [voided, recorded] },
+  ]);
+  assert.equal(evaluateV2CertificateEligibility(knockoutFormat, "user-a").state, "INTEGRITY_ERROR");
+});
+
 test("VOIDED, READY, and SCHEDULED pairs against active opponents remain incomplete before closure", () => {
   for (const status of ["VOIDED", "READY", "SCHEDULED"] as const) {
     const a = entry("entry-a", ["user-a"], "single");
