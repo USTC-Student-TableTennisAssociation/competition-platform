@@ -538,6 +538,7 @@ function validateRevisionHistory(
   fixture: V2CertificateFixtureSnapshot,
   rosterUserIds: readonly string[],
   matchType: MatchType,
+  allowsReopenedPlayedResult: boolean,
 ): Readonly<{ pending: Revision | null; confirmed: Revision | null }> | null {
   const revisionsById = new Map<string, Revision>();
   const revisionNumbers = new Set<number>();
@@ -613,8 +614,15 @@ function validateRevisionHistory(
   if (fixture.status === "COMPLETED") {
     authoritativeHead = currentConfirmed;
   } else if (fixture.status === "VOIDED" && fixture.completedAt !== null) {
-    if (effectiveVoided.length !== 1) return null;
-    authoritativeHead = effectiveVoided[0];
+    if (
+      effectiveVoided.length === 0 ||
+      (!allowsReopenedPlayedResult && effectiveVoided.length !== 1)
+    ) {
+      return null;
+    }
+    authoritativeHead = effectiveVoided.reduce((latest, revision) =>
+      revision.revisionNumber > latest.revisionNumber ? revision : latest,
+    );
   } else if (effectiveVoided.length !== 0) {
     return null;
   }
@@ -643,6 +651,23 @@ function validateRevisionHistory(
     }
     current = predecessor;
   }
+  const authoritativeRoot = current;
+  // A reopened group-only fixture starts a new played result history. An earlier,
+  // independently voided result has already been fully reversed and is never evidence.
+  const earlierVoidedIds = new Set(
+    allowsReopenedPlayedResult && authoritativeRoot?.resolutionKind === "PLAYED"
+      ? effectiveVoided
+          .filter((revision) =>
+            revision.resolutionKind === "PLAYED" &&
+            revision.supersedesRevisionId === null &&
+            revision.revisionNumber < authoritativeRoot.revisionNumber &&
+            revision.resolvedAt !== null &&
+            authoritativeRoot.resolvedAt !== null &&
+            revision.resolvedAt.getTime() <= authoritativeRoot.resolvedAt.getTime(),
+          )
+          .map((revision) => revision.id)
+      : [],
+  );
   if (
     fixture.resultRevisions.some(
       (revision) =>
@@ -652,7 +677,7 @@ function validateRevisionHistory(
     return null;
   }
   for (const revision of fixture.resultRevisions) {
-    if (authoritativeChain.has(revision.id)) continue;
+    if (authoritativeChain.has(revision.id) || earlierVoidedIds.has(revision.id)) continue;
     if (revision.supersedesRevisionId === null) {
       if (
         revision.status === "SUPERSEDED" ||
@@ -809,7 +834,12 @@ function validateFixture(
 
   const revisions = administrative && fixture.resultRevisions.length === 0
     ? { pending: null, confirmed: null }
-    : validateRevisionHistory(fixture, [...sideAUserIds, ...sideBUserIds], snapshot.match.type);
+    : validateRevisionHistory(
+        fixture,
+        [...sideAUserIds, ...sideBUserIds],
+        snapshot.match.type,
+        isGroup && snapshot.match.format === "group_only",
+      );
   if (!revisions) return integrity(fixture.id);
   return {
     fixture,
